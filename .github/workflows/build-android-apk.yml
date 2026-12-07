@@ -1,0 +1,122 @@
+name: Build Android APK (Capacitor Cloud Build)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "Production HTTPS URL for Capacitor WebView"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Initialize & Sync Capacitor Android Project
+        env:
+          CAPACITOR_SERVER_URL: ${{ inputs.server_url || secrets.PRODUCTION_APP_URL || 'https://duty-management-system.vercel.app' }}
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Android Permissions, Camera Support & App Branding
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          node -e '
+            const fs = require("fs");
+            let xml = fs.readFileSync("android/app/src/main/AndroidManifest.xml", "utf8");
+            const perms = [
+              "<uses-permission android:name=\"android.permission.INTERNET\" />",
+              "<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />",
+              "<uses-permission android:name=\"android.permission.CAMERA\" />",
+              "<uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\" />",
+              "<uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />",
+              "<uses-feature android:name=\"android.hardware.camera.front\" android:required=\"false\" />"
+            ];
+            for (const p of perms) {
+              if (!xml.includes(p)) {
+                xml = xml.replace("<application", "    " + p + "\n    <application");
+              }
+            }
+            fs.writeFileSync("android/app/src/main/AndroidManifest.xml", xml);
+          '
+
+      - name: Build Signed Release APK (if signing secrets configured) or Debug APK
+        id: build_apk
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          chmod +x gradlew
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "Signing release APK using GitHub Secrets..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release-keystore.jks
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$(pwd)/app/release-keystore.jks" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="DutyManagementSystem-release.apk"
+          else
+            echo "Release signing secrets not set; building installable signed debug APK..."
+            ./gradlew assembleDebug
+            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+            APK_NAME="DutyManagementSystem-debug.apk"
+          fi
+          mkdir -p ../dist-apk
+          cp "$APK_SRC" "../dist-apk/$APK_NAME"
+          echo "apk_path=dist-apk/$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh "../dist-apk/$APK_NAME"
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duty-management-system-apk
+          path: ${{ steps.build_apk.outputs.apk_path }}
+          retention-days: 90
+
+      - name: Publish APK to GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Duty Management System APK v1.0.${{ github.run_number }}
+          body: |
+            Automated Android APK build for **Duty Management System**.
+            - Package ID: `com.khanenterprise.dutymanagement`
+            - Camera permissions & HTTPS WebView enabled
+            - Built via GitHub Actions cloud infrastructure
+          files: ${{ steps.build_apk.outputs.apk_path }}

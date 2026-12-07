@@ -1,0 +1,10 @@
+{
+  "name": "Duty Management System",
+  "short_name": "Duty MS",
+  "description": "Professional Workforce Duty Management System",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060b16",
+  "theme_color": "#4f46e5",
+  "orientation": "portrait-primary"
+}
