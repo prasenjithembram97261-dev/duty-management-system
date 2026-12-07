@@ -762,8 +762,16 @@ CREATE POLICY "storage_safety_pass_own_or_admin" ON storage.objects
   );
 
 CREATE POLICY "storage_safety_pass_admin_write" ON storage.objects
-  FOR INSERT TO authenticated
+  FOR ALL TO authenticated
+  USING (bucket_id = 'safety-passes' AND public.is_active_admin())
   WITH CHECK (bucket_id = 'safety-passes' AND public.is_active_admin());
+
+-- Lock down SECURITY DEFINER RPC execution strictly to server-side service_role
+REVOKE ALL ON FUNCTION public.verify_employee_sp_number(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_employee_sp_number(TEXT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.process_duty_approval(UUID, TEXT, TEXT, TEXT, UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.process_duty_approval(UUID, TEXT, TEXT, TEXT, UUID) TO service_role;
 
 CREATE POLICY "storage_biometric_own_or_admin" ON storage.objects
   FOR ALL TO authenticated
