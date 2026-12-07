@@ -32,8 +32,14 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Preinstalled Android SDK & Licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install dependencies
         run: npm ci
@@ -49,7 +55,6 @@ jobs:
 
       - name: Configure Android Permissions, Camera Support & App Branding
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
           node -e '
             const fs = require("fs");
             let xml = fs.readFileSync("android/app/src/main/AndroidManifest.xml", "utf8");
@@ -69,7 +74,7 @@ jobs:
             fs.writeFileSync("android/app/src/main/AndroidManifest.xml", xml);
           '
 
-      - name: Build Signed Release APK (if signing secrets configured) or Debug APK
+      - name: Build Signed Release APK (via GitHub Secrets)
         id: build_apk
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -79,18 +84,26 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
-            echo "Signing release APK using GitHub Secrets..."
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release-keystore.jks
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "Preparing release keystore from GitHub Secrets..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release-input.p12
+            # Detect actual alias inside PKCS12 and convert cleanly to JKS for Gradle signing
+            SRC_ALIAS=$(keytool -list -keystore app/release-input.p12 -storetype PKCS12 -storepass "$ANDROID_KEYSTORE_PASSWORD" | grep PrivateKeyEntry | head -n 1 | cut -d',' -f1)
+            TARGET_ALIAS="${ANDROID_KEY_ALIAS:-dmsrelease}"
+            keytool -importkeystore \
+              -srckeystore app/release-input.p12 -srcstoretype PKCS12 -srcstorepass "$ANDROID_KEYSTORE_PASSWORD" -srcalias "$SRC_ALIAS" \
+              -destkeystore app/release-keystore.jks -deststoretype JKS -deststorepass "$ANDROID_KEYSTORE_PASSWORD" -destalias "$TARGET_ALIAS" -destkeypass "${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            rm -f app/release-input.p12
+
             ./gradlew assembleRelease \
               -Pandroid.injected.signing.store.file="$(pwd)/app/release-keystore.jks" \
               -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
-              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.alias="$TARGET_ALIAS" \
               -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
             APK_SRC="app/build/outputs/apk/release/app-release.apk"
             APK_NAME="DutyManagementSystem-release.apk"
           else
-            echo "Release signing secrets not set; building installable signed debug APK..."
+            echo "Release signing secrets not set; building installable debug APK..."
             ./gradlew assembleDebug
             APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
             APK_NAME="DutyManagementSystem-debug.apk"
@@ -115,7 +128,7 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: Duty Management System APK v1.0.${{ github.run_number }}
           body: |
-            Automated Android APK build for **Duty Management System**.
+            Automated signed Android APK build for **Duty Management System**.
             - Package ID: `com.khanenterprise.dutymanagement`
             - Camera permissions & HTTPS WebView enabled
             - Built via GitHub Actions cloud infrastructure
